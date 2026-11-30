@@ -137,6 +137,33 @@ const SETTINGS: &[Setting] = &[
                 .map_err(|e| e.to_string())
         },
     },
+    Setting {
+        key: SectionKey::MaxLength,
+        title: "Max length",
+        hint: "Longest dictation: at this length recording stops and what you said is typed.",
+        table: "audio",
+        name: "max_clip_secs",
+        options: Options::Fixed(|| {
+            listed(&[
+                ("1 min", "60", ""),
+                ("2 min", "120", ""),
+                ("3 min", "180", ""),
+                ("5 min", "300", ""),
+                ("10 min", "600", ""),
+            ])
+        }),
+        read: |cfg| cfg.audio.max_clip_secs.to_string(),
+        write: |v| {
+            let secs: f64 = v
+                .parse()
+                .map_err(|e| format!("{v:?} is not a duration in seconds ({e})"))?;
+            if secs > 0.0 && secs.is_finite() {
+                Ok(Value::from(secs))
+            } else {
+                Err(format!("{v:?} is not a positive duration in seconds"))
+            }
+        },
+    },
 ];
 
 /// The options of a [`ConfigChoice`], in its `ALL` order, labeled by `describe`
@@ -379,6 +406,8 @@ mod tests {
         for (key, bad) in [
             (SectionKey::AutoStop, "soon"),
             (SectionKey::AutoStop, "-1"),
+            (SectionKey::MaxLength, "forever"),
+            (SectionKey::MaxLength, "-60"),
             (SectionKey::Engine, "vosk"),
             (SectionKey::Typing, "Paste"),
         ] {
@@ -458,8 +487,10 @@ mod tests {
         let mut cfg = parse(config::default_config_toml());
         cfg.stt.language = "ja".into();
         cfg.audio.silence_timeout_ms = 2500;
+        cfg.audio.max_clip_secs = 90.5;
         let form = form_for(&cfg);
         assert_eq!(form.value(SectionKey::Language), Some("ja"));
         assert_eq!(form.value(SectionKey::AutoStop), Some("2500"));
+        assert_eq!(form.value(SectionKey::MaxLength), Some("90.5"));
     }
 }

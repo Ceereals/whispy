@@ -14,11 +14,15 @@ use std::time::Duration;
 use tracing::{debug, warn};
 use whispy_common::inference::{self, BOUNDARY, Request, Response, SAMPLE_RATE};
 
+/// Audio covered by one `stt.timeout_secs`; longer clips get proportionally more.
+const TIMEOUT_AUDIO_SECS: usize = 30;
+
 /// HTTP client for a running whisper-server instance.
 pub struct SttClient {
     base_url: String,
     language: String,
     prompt: Option<String>,
+    timeout_secs: u64,
     agent: ureq::Agent,
 }
 
@@ -66,11 +70,12 @@ impl SttClient {
             base_url: base_url(&cfg.host, cfg.port),
             language: cfg.language.clone(),
             prompt,
+            timeout_secs: cfg.timeout_secs,
             // Non-2xx responses come back as `Ok` so the error body can be reported.
             // whisper-server is always local: never route audio through an
             // environment proxy (ureq 3 honors HTTP(S)_PROXY by default).
+            // The timeout is set per request, sized to the clip.
             agent: ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
                 .http_status_as_error(false)
                 .proxy(None)
                 .build()
@@ -102,6 +107,9 @@ impl SttClient {
                 "Content-Type",
                 format!("multipart/form-data; boundary={BOUNDARY}"),
             )
+            .config()
+            .timeout_global(Some(request_timeout(self.timeout_secs, samples.len())))
+            .build()
             .send(&body[..])
             .map_err(|e| SttError::Http(format!("transport error contacting {url}: {e}")))?;
         if !resp.status().is_success() {
@@ -122,6 +130,15 @@ impl SttClient {
 
         Ok(aggregate(parsed))
     }
+}
+
+/// How long one `/inference` request for `samples` may take: `timeout_secs`
+/// for every started [`TIMEOUT_AUDIO_SECS`] of audio, so a long dictation isn't
+/// cut off by a budget sized for a short one.
+fn request_timeout(timeout_secs: u64, samples: usize) -> Duration {
+    let per_slice = SAMPLE_RATE as usize * TIMEOUT_AUDIO_SECS;
+    let slices = samples.div_ceil(per_slice).max(1);
+    Duration::from_secs(timeout_secs.saturating_mul(slices as u64))
 }
 
 /// `http://host:port`, bracketing an IPv6 literal host (`[::1]`).
@@ -206,6 +223,17 @@ mod tests {
         assert_eq!(base_url("localhost", 8181), "http://localhost:8181");
         assert_eq!(base_url("::1", 8181), "http://[::1]:8181");
         assert_eq!(base_url("[::1]", 8181), "http://[::1]:8181");
+    }
+
+    #[test]
+    fn request_timeout_grows_with_the_clip() {
+        let secs =
+            |audio_secs: usize| request_timeout(30, audio_secs * SAMPLE_RATE as usize).as_secs();
+        assert_eq!(request_timeout(30, 0).as_secs(), 30);
+        assert_eq!(secs(5), 30);
+        assert_eq!(secs(30), 30);
+        assert_eq!(secs(31), 60);
+        assert_eq!(secs(300), 300);
     }
 
     #[test]

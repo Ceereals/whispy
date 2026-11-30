@@ -3,13 +3,17 @@
 //! [`App`] maps socket commands onto the lifecycle of a dictation:
 //!
 //! ```text
-//!            start                    stop / trailing silence
-//!   Idle ─────────────► Recording ───────────────────────────► Idle
-//!    ▲                     │ max duration (too_long)            │ clip handed off
-//!    │  stop / cancel /    ▼                                    ▼
-//!    └───── start ─────  Overrun            Transcribing ─► filter ─► Delivering
-//!                                           (off-thread)             ─► success / error ─► Idle
+//!            start          stop / trailing silence / max length
+//!   Idle ─────────────► Recording ──────────────────────────────► Idle
+//!                                                                  │ clip handed off
+//!                                                                  ▼
+//!                       Transcribing ─► filter ─► Delivering ─► success / error ─► Idle
+//!                       (off-thread)
 //! ```
+//!
+//! Reaching `audio.max_clip_secs` ends a recording like trailing silence does:
+//! what was said is transcribed and delivered, with a notification that the
+//! recording was cut at the limit.
 //!
 //! Only one capture is live at a time (the `Recording` slot); the clips it hands
 //! off transcribe on their own threads, so a new recording may start while an
@@ -44,16 +48,14 @@ use crate::transcripts::{Record, TranscriptLog};
 pub struct CaptureEvents {
     /// Called roughly every `rms_interval_ms` with a normalized RMS in `[0, 1]`.
     pub rms: Box<dyn Fn(f32) + Send>,
-    /// Fires once if the clip reaches `max_clip_secs`; the capture auto-stops.
-    pub too_long: Box<dyn FnOnce() + Send>,
+    /// Fires once when the clip reaches `max_clip_secs` and capture ends.
+    pub max_length: Box<dyn FnOnce() + Send>,
     /// Fires once when trailing silence after speech ends the clip.
     pub silence: Box<dyn FnOnce() + Send>,
 }
 
 /// A live capture, as the session drives it.
 pub trait Capture: Send {
-    /// True once the capture hit the max-duration cap and stopped on its own.
-    fn auto_stopped(&self) -> bool;
     /// Stop and return the clip, or `None` if it is too short or held no speech.
     fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>>;
     /// Stop and discard the clip.
@@ -71,8 +73,12 @@ pub trait Ports: Send + Sync {
     fn focused_window(&self) -> Option<String>;
     /// Post-process an accepted transcript for `ctx` and inject it.
     fn deliver(&self, text: String, ctx: &AppContext) -> Result<(), InjectError>;
-    /// A desktop notification for a hard failure (the adapter decides whether it shows).
+    /// A desktop notification for a hard failure, which the pill also shows as
+    /// an error (the adapter decides whether it shows, per `ui.notify`).
     fn notify(&self, summary: &str, body: &str);
+    /// A desktop notification the pill has no way to show, such as a
+    /// recording cut at the length limit (shown unless `ui.notify = "off"`).
+    fn notice(&self, summary: &str, body: &str);
     /// Append one transcription record (accepted or dropped) to the transcript log.
     fn log_transcript(&self, transcription: &Transcription, drop_reason: Option<&str>);
     /// Run `job` on its own thread.
@@ -100,7 +106,7 @@ struct Clip {
 /// The session's mutable state, under one lock.
 #[derive(Default)]
 struct Lifecycle {
-    /// The live (or overrun) recording, if any.
+    /// The live recording, if any.
     recording: Option<Recording>,
     /// The id the next recording gets. Ids only grow, so a larger id is newer.
     next_id: u64,
@@ -109,13 +115,13 @@ struct Lifecycle {
     cancelled_below: u64,
 }
 
-impl Lifecycle {
-    /// Whether a recording is capturing right now (live, not overrun).
-    fn is_recording(&self) -> bool {
-        self.recording
-            .as_ref()
-            .is_some_and(|r| !r.capture.auto_stopped())
-    }
+/// Why a recording stopped on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoStop {
+    /// Trailing silence after speech.
+    Silence,
+    /// The clip reached `audio.max_clip_secs`.
+    MaxLength,
 }
 
 /// How one clip ended.
@@ -164,6 +170,7 @@ impl App {
             injector: Injector::new(&cfg.injection, Arc::clone(&desktop)),
             pipeline,
             notify: cfg.ui.notify.should_notify(server),
+            notice: cfg.ui.notify.should_notice(),
             desktop,
         };
         Self::with_ports(cfg, status, blacklist, Box::new(ports))
@@ -199,11 +206,6 @@ impl App {
 
     fn start(self: &Arc<Self>, workflow: Option<String>) -> Resp {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle lock");
-        // An overrun recording (too_long, already reported) that no stop/cancel
-        // reclaimed: tear it down and start fresh.
-        if let Some(stale) = lifecycle.recording.take_if(|r| r.capture.auto_stopped()) {
-            stale.capture.cancel();
-        }
         if lifecycle.recording.is_some() {
             return Resp::err("already recording");
         }
@@ -227,29 +229,35 @@ impl App {
         }
     }
 
-    /// The callbacks for recording `id`: meter, max-duration overrun, auto-stop.
+    /// The callbacks for recording `id`: meter, and the two auto-stops (max
+    /// length, trailing silence), which both finish the recording.
     fn capture_events(self: &Arc<Self>, id: u64) -> CaptureEvents {
         let rms_status = self.status.clone();
-        let too_long = Arc::clone(self);
-        // The capture fires `silence` from its reader thread, and finishing
-        // joins that very thread: finish on a fresh thread to avoid a self-join.
+        let max_length = Arc::clone(self);
         let silence = Arc::clone(self);
         CaptureEvents {
             rms: Box::new(move |rms| rms_status.recording(rms)),
-            too_long: Box::new(move || {
-                warn!("clip exceeded max duration");
-                let message = "clip exceeded the maximum duration";
-                too_long.status.error("too_long", message);
-                too_long
-                    .ports
-                    .notify("Dictation too long", "Clip exceeded the maximum duration.");
+            max_length: Box::new(move || {
+                info!(
+                    max_clip_secs = max_length.cfg.audio.max_clip_secs,
+                    "auto-stop at max clip length"
+                );
+                max_length.spawn_auto_finish(id, AutoStop::MaxLength);
             }),
             silence: Box::new(move || {
                 info!("auto-stop on trailing silence");
-                let app = Arc::clone(&silence);
-                silence.ports.spawn(Box::new(move || app.auto_finish(id)));
+                silence.spawn_auto_finish(id, AutoStop::Silence);
             }),
         }
+    }
+
+    /// Finish recording `id` after it stopped on its own. The capture reports
+    /// that from its reader thread, and finishing joins that very thread:
+    /// finish on a fresh thread to avoid a self-join. Nothing else runs on the
+    /// reader thread, so the hand-off is immediate.
+    fn spawn_auto_finish(self: &Arc<Self>, id: u64, why: AutoStop) {
+        let app = Arc::clone(self);
+        self.ports.spawn(Box::new(move || app.auto_finish(id, why)));
     }
 
     fn stop(self: &Arc<Self>) -> Resp {
@@ -264,16 +272,26 @@ impl App {
         Resp::ok()
     }
 
-    /// Finish recording `id`, which auto-stopped on trailing silence, exactly as
-    /// an explicit `stop` would. Runs on its own thread; a no-op if a stop or
-    /// cancel already reclaimed that recording (even if a newer one is live).
-    fn auto_finish(&self, id: u64) {
-        if let Some(clip) = self
+    /// Finish recording `id`, which auto-stopped (trailing silence or max
+    /// length), exactly as an explicit `stop` would. Runs on its own thread; a
+    /// no-op if a stop or cancel already reclaimed that recording (even if a
+    /// newer one is live). A clip cut at the length limit is announced, since
+    /// the speaker may not have finished; a cut with nothing to transcribe isn't.
+    fn auto_finish(&self, id: u64, why: AutoStop) {
+        let Some(clip) = self
             .take_recording(|r| r.id == id)
             .and_then(|r| self.close(r))
-        {
-            self.process(clip);
+        else {
+            return;
+        };
+        if why == AutoStop::MaxLength {
+            let secs = self.cfg.audio.max_clip_secs;
+            self.ports.notice(
+                "Dictation hit the time limit",
+                &format!("Recording stopped at {secs} s; transcribing what you said."),
+            );
         }
+        self.process(clip);
     }
 
     /// Discard the recording and every clip still in flight that has not
@@ -318,21 +336,16 @@ impl App {
         if id < lifecycle.cancelled_below {
             return false;
         }
-        if !lifecycle.is_recording() {
+        if lifecycle.recording.is_none() {
             publish(&self.status);
         }
         true
     }
 
-    /// Stop a recording and hand off its clip. An overrun capture is discarded
-    /// (`too_long` was already reported) and a too-short or speechless clip goes
-    /// back to idle silently; neither yields a clip.
+    /// Stop a recording and hand off its clip. A too-short or speechless clip
+    /// goes back to idle silently and yields none.
     fn close(&self, recording: Recording) -> Option<Clip> {
         let Recording { id, capture, ctx } = recording;
-        if capture.auto_stopped() {
-            capture.cancel();
-            return None;
-        }
         let Some(samples) = capture.finish(self.cfg.audio.min_samples()) else {
             self.report(id, Status::idle);
             return None;
@@ -443,18 +456,23 @@ struct LivePorts {
     /// Post-transcription text pipeline, prepared at startup.
     pipeline: TextPipeline,
     injector: Injector,
-    /// Whether notifications show at all (`ui.notify` for this display server,
-    /// see [`NotifyMode::should_notify`]).
+    /// Whether failure notifications show at all (`ui.notify` for this display
+    /// server, see [`NotifyMode::should_notify`]).
     ///
     /// [`NotifyMode::should_notify`]: crate::config::NotifyMode::should_notify
     notify: bool,
+    /// Whether notices the pill can't show are sent (see
+    /// [`NotifyMode::should_notice`]).
+    ///
+    /// [`NotifyMode::should_notice`]: crate::config::NotifyMode::should_notice
+    notice: bool,
 }
 
 impl Ports for LivePorts {
     fn start_capture(&self, events: CaptureEvents) -> std::io::Result<Box<dyn Capture>> {
         let capture = self
             .recorder
-            .start(events.rms, events.too_long, events.silence)?;
+            .start(events.rms, events.max_length, events.silence)?;
         Ok(Box::new(PwCapture(capture)))
     }
 
@@ -481,6 +499,12 @@ impl Ports for LivePorts {
         }
     }
 
+    fn notice(&self, summary: &str, body: &str) {
+        if self.notice {
+            notify(summary, body);
+        }
+    }
+
     fn log_transcript(&self, transcription: &Transcription, drop_reason: Option<&str>) {
         log_transcript(transcription, drop_reason);
     }
@@ -494,10 +518,6 @@ impl Ports for LivePorts {
 struct PwCapture(audio::Capture);
 
 impl Capture for PwCapture {
-    fn auto_stopped(&self) -> bool {
-        self.0.auto_stopped()
-    }
-
     fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>> {
         self.0.finish(min_samples)
     }
@@ -515,7 +535,7 @@ fn log_transcript(t: &Transcription, drop_reason: Option<&str>) {
     }
 }
 
-/// Best-effort desktop notification for hard failures (not routine filter drops).
+/// Best-effort desktop notification via `notify-send`.
 fn notify(summary: &str, body: &str) {
     let _ = crate::proc::status(
         std::process::Command::new("notify-send")
@@ -530,7 +550,7 @@ fn notify(summary: &str, body: &str) {
 mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::JoinHandle;
 
@@ -548,7 +568,6 @@ mod tests {
     struct FakeCapture {
         events: Mutex<Option<CaptureEvents>>,
         samples: usize,
-        auto_stopped: AtomicBool,
         finished: AtomicUsize,
         cancelled: AtomicUsize,
     }
@@ -558,10 +577,9 @@ mod tests {
             self.events.lock().unwrap().take().expect("events")
         }
 
-        /// What the reader does at `max_clip_secs`: flag, then report.
-        fn overrun(&self) {
-            self.auto_stopped.store(true, Ordering::Relaxed);
-            (self.take_events().too_long)();
+        /// What the reader does at `max_clip_secs`.
+        fn max_length(&self) {
+            (self.take_events().max_length)();
         }
 
         fn silence(&self) {
@@ -576,10 +594,6 @@ mod tests {
     struct CaptureHandle(Arc<FakeCapture>);
 
     impl Capture for CaptureHandle {
-        fn auto_stopped(&self) -> bool {
-            self.0.auto_stopped.load(Ordering::Relaxed)
-        }
-
         fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>> {
             self.0.finished.fetch_add(1, Ordering::Relaxed);
             (self.0.samples >= min_samples).then(|| vec![0; self.0.samples])
@@ -603,6 +617,7 @@ mod tests {
         inject_error: Mutex<Option<InjectError>>,
         delivered: Mutex<Vec<(String, Option<String>)>>,
         notified: Mutex<Vec<String>>,
+        noticed: Mutex<Vec<String>>,
         logged: Mutex<Vec<Option<String>>>,
         threads: Mutex<Vec<JoinHandle<()>>>,
     }
@@ -641,6 +656,10 @@ mod tests {
 
         fn notified(&self) -> Vec<String> {
             self.notified.lock().unwrap().clone()
+        }
+
+        fn noticed(&self) -> Vec<String> {
+            self.noticed.lock().unwrap().clone()
         }
 
         fn logged(&self) -> Vec<Option<String>> {
@@ -685,6 +704,10 @@ mod tests {
 
         fn notify(&self, summary: &str, _body: &str) {
             self.notified.lock().unwrap().push(summary.to_string());
+        }
+
+        fn notice(&self, summary: &str, _body: &str) {
+            self.noticed.lock().unwrap().push(summary.to_string());
         }
 
         fn log_transcript(&self, _t: &Transcription, drop_reason: Option<&str>) {
@@ -846,38 +869,79 @@ mod tests {
     }
 
     #[test]
-    fn an_overrun_recording_is_reclaimed_by_the_next_start() {
-        let h = Harness::new("too-long");
+    fn reaching_the_max_length_delivers_what_was_said() {
+        // Regression (#15): the clip was discarded with `error: too_long`.
+        let h = Harness::new("max-length");
         h.start();
-        h.fake.capture(0).overrun();
-
-        let snap = h.state();
-        assert_eq!(snap.state, State::Error);
-        assert_eq!(snap.error_kind.as_deref(), Some("too_long"));
-        assert_eq!(h.fake.notified(), ["Dictation too long"]);
-
-        // The stale capture is torn down and a fresh one starts.
-        h.start();
-        assert_eq!(h.fake.capture(0).cancelled.load(Ordering::Relaxed), 1);
-        assert_eq!(h.state().state, State::Recording);
-
-        h.stop();
+        h.fake.capture(0).max_length();
         h.fake.settle();
-        assert_eq!(h.fake.capture(1).finished.load(Ordering::Relaxed), 1);
+
+        assert_eq!(h.fake.capture(0).finished.load(Ordering::Relaxed), 1);
         assert_eq!(h.fake.delivered(), ["hello world"]);
+        assert_eq!(h.state().state, State::Success);
+        assert_eq!(h.fake.noticed(), ["Dictation hit the time limit"]);
+        assert!(h.fake.notified().is_empty(), "not a failure");
+        assert_err(&h.send(Cmd::Stop), "not recording");
+
+        // The next dictation starts normally.
+        h.start();
+        assert_eq!(h.state().state, State::Recording);
     }
 
     #[test]
-    fn stopping_an_overrun_recording_discards_it() {
-        let h = Harness::new("too-long-stop");
+    fn a_speechless_clip_at_the_max_length_goes_back_to_idle_silently() {
+        // A stuck key: nothing to transcribe, so nothing to announce either.
+        let h = Harness::new("max-length-silent");
+        *h.fake.clip_samples.lock().unwrap() = Some(10);
         h.start();
-        h.fake.capture(0).overrun();
-        h.stop();
+        h.fake.capture(0).max_length();
         h.fake.settle();
 
-        assert_eq!(h.fake.capture(0).cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(h.state().state, State::Idle);
         assert_eq!(h.fake.transcribed.load(Ordering::Relaxed), 0);
-        assert_eq!(h.state().error_kind.as_deref(), Some("too_long"));
+        assert!(h.fake.noticed().is_empty(), "nothing expected");
+    }
+
+    #[test]
+    fn cancel_racing_the_max_length_discards_the_clip() {
+        for round in 0..50 {
+            let h = Harness::new(&format!("max-length-cancel-{round}"));
+            h.start();
+            let capture = h.fake.capture(0);
+            let limit = std::thread::spawn(move || capture.max_length());
+            assert_ok(&h.send(Cmd::Cancel));
+            limit.join().unwrap();
+            h.fake.settle();
+
+            assert_eq!(h.fake.capture(0).closes(), 1);
+            assert!(
+                h.fake.delivered().is_empty(),
+                "a cancelled clip must not paste"
+            );
+            assert_eq!(h.state().state, State::Idle);
+        }
+    }
+
+    #[test]
+    fn max_length_racing_an_explicit_stop_finishes_exactly_once() {
+        // Push-to-talk: the key is released right as the limit is reached.
+        for round in 0..50 {
+            let h = Harness::new(&format!("max-length-race-{round}"));
+            h.start();
+            let capture = h.fake.capture(0);
+            let limit = std::thread::spawn(move || capture.max_length());
+            let stopped = h.send(Cmd::Stop);
+            limit.join().unwrap();
+            h.fake.settle();
+
+            assert!(
+                stopped.ok || stopped.error.as_deref() == Some("not recording"),
+                "{stopped:?}"
+            );
+            assert_eq!(h.fake.capture(0).closes(), 1);
+            assert_eq!(h.fake.transcribed.load(Ordering::Relaxed), 1);
+            assert_eq!(h.fake.delivered(), ["hello world"]);
+        }
     }
 
     #[test]
@@ -889,6 +953,7 @@ mod tests {
 
         assert_eq!(h.fake.delivered(), ["hello world"]);
         assert_eq!(h.state().state, State::Success);
+        assert!(h.fake.noticed().is_empty(), "a silence stop is expected");
         assert_err(&h.send(Cmd::Stop), "not recording");
     }
 

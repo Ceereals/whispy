@@ -6,15 +6,16 @@
 //! container whose samples are big-endian, and reading those as little-endian turns
 //! speech into noise (whisper then hallucinates). See [`record_args`]. A
 //! reader thread parses it into `i16` samples, applies `audio.gain`, reports RMS
-//! every `audio.rms_interval_ms`, and caps the buffer at `audio.max_clip_secs`
-//! (firing `on_too_long`). The first ~50 ms are dropped to skip the USB codec's
-//! stream-start transient, which would otherwise dominate peak normalization.
+//! every `audio.rms_interval_ms`, and stops at `audio.max_clip_secs` (firing
+//! `on_max_length`; what was captured is kept). The first ~50 ms are dropped to
+//! skip the USB codec's stream-start transient, which would otherwise dominate
+//! peak normalization.
 //!
 //! On stop, the buffer is peak-normalized (only amplifying quiet clips) before
 //! transcription — the mic records ~20-25 dB low (see docs/stt-benchmark.md).
 
 use std::io::{BufReader, ErrorKind, Read};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -52,13 +53,14 @@ impl Recorder {
     }
 
     /// Start capturing. `on_rms` is called roughly every `rms_interval_ms` with a
-    /// normalized RMS in `[0, 1]`. `on_too_long` fires once if the clip reaches
-    /// `max_clip_secs` (capture stops accumulating). `on_silence` fires once if,
-    /// after speech has been heard, the clip goes silent for `silence_timeout_ms`.
+    /// normalized RMS in `[0, 1]`. `on_max_length` fires once if the clip reaches
+    /// `max_clip_secs` (capture stops accumulating; the samples are kept for
+    /// [`Capture::finish`]). `on_silence` fires once if, after speech has been
+    /// heard, the clip goes silent for `silence_timeout_ms`.
     pub fn start<R, M, S>(
         &self,
         on_rms: R,
-        on_too_long: M,
+        on_max_length: M,
         on_silence: S,
     ) -> std::io::Result<Capture>
     where
@@ -88,7 +90,7 @@ impl Recorder {
                 &cfg,
                 reader_signals,
                 on_rms,
-                on_too_long,
+                on_max_length,
                 on_silence,
             )
         });
@@ -154,15 +156,18 @@ impl Capture {
     }
 }
 
-fn read_loop<R, M, S>(
-    stdout: ChildStdout,
+/// Parse raw s16le PCM from `stdout` (`pw-record`'s pipe) until EOF, a stop
+/// request, the max length or trailing silence, and return the samples read.
+fn read_loop<P, R, M, S>(
+    stdout: P,
     cfg: &Audio,
     signals: Signals,
     on_rms: R,
-    on_too_long: M,
+    on_max_length: M,
     on_silence: S,
 ) -> Vec<i16>
 where
+    P: Read,
     R: Fn(f32),
     M: FnOnce(),
     S: FnOnce(),
@@ -190,7 +195,7 @@ where
     let mut skipped = 0usize;
     let mut sq_sum = 0.0f64;
     let mut window_count = 0usize;
-    let mut too_long = false;
+    let mut hit_max = false;
 
     'outer: loop {
         if signals.stop.load(Ordering::Relaxed) {
@@ -246,7 +251,7 @@ where
             }
 
             if samples.len() >= max_samples {
-                too_long = true;
+                hit_max = true;
                 break 'outer;
             }
         }
@@ -255,9 +260,9 @@ where
 
     signals.speech_heard.store(speech_seen, Ordering::Relaxed);
 
-    if too_long {
+    if hit_max {
         signals.auto_stopped.store(true, Ordering::Relaxed);
-        on_too_long();
+        on_max_length();
     } else if hit_silence {
         debug!(silent_windows, "trailing-silence auto-stop");
         on_silence();
@@ -355,6 +360,62 @@ mod tests {
     fn record_args_target_the_configured_source() {
         let args = record_args(16000, 1, "podmic-mono");
         assert_eq!(args[..3], ["--target", "podmic-mono", "--raw"]);
+    }
+
+    /// The embedded default audio settings.
+    fn default_audio() -> Audio {
+        let cfg: crate::config::Config =
+            toml::from_str(crate::config::default_config_toml()).expect("defaults parse");
+        cfg.audio
+    }
+
+    /// `secs` of a loud square wave as `pw-record --raw` emits it.
+    fn speech_pcm(rate: u32, secs: u32) -> Vec<u8> {
+        (0..rate * secs)
+            .flat_map(|i| if i % 32 < 16 { 8000_i16 } else { -8000 }.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn reaching_the_max_length_keeps_what_was_captured() {
+        // Regression (#15): the clip at the limit must survive for transcription.
+        let mut cfg = default_audio();
+        cfg.max_clip_secs = 0.5;
+        cfg.silence_timeout_ms = 0;
+        let signals = Signals::default();
+        let fired = std::cell::Cell::new(false);
+        let samples = read_loop(
+            std::io::Cursor::new(speech_pcm(cfg.rate, 2)),
+            &cfg,
+            signals.clone(),
+            |_| {},
+            || fired.set(true),
+            || panic!("no silence in a square wave"),
+        );
+
+        assert!(fired.get(), "on_max_length fires");
+        assert_eq!(samples.len(), cfg.max_samples());
+        assert!(signals.auto_stopped.load(Ordering::Relaxed));
+        assert!(signals.speech_heard.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_clip_under_the_max_length_reads_to_eof() {
+        let mut cfg = default_audio();
+        cfg.silence_timeout_ms = 0;
+        let signals = Signals::default();
+        let samples = read_loop(
+            std::io::Cursor::new(speech_pcm(cfg.rate, 1)),
+            &cfg,
+            signals.clone(),
+            |_| {},
+            || panic!("under the limit"),
+            || panic!("no silence in a square wave"),
+        );
+
+        let skipped = (u64::from(cfg.rate) * SKIP_MS / 1000) as usize;
+        assert_eq!(samples.len(), cfg.rate as usize - skipped);
+        assert!(!signals.auto_stopped.load(Ordering::Relaxed));
     }
 
     #[test]

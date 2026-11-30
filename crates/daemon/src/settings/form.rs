@@ -15,6 +15,8 @@ pub enum SectionKey {
     Typing,
     /// `audio.silence_timeout_ms`.
     AutoStop,
+    /// `audio.max_clip_secs`.
+    MaxLength,
     /// Recent transcripts (read-only).
     History,
 }
