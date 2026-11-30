@@ -15,9 +15,9 @@ recording is live at a time, but an earlier clip may still be transcribing.
 `cancel` discards the recording and any clip not yet being injected. See `crates/daemon/src/app.rs`.
 
 **Editable setting** — a config value the settings screen (`whispy-daemon
-settings`) changes: microphone, engine, language, typing mode, auto-stop. Each is
-declared once with its `[table] key`, its options, and how it is read from the
-config and written back into `config.toml` (comments kept). See
+settings`) changes: microphone, engine, language, typing mode, auto-stop, max
+length. Each is declared once with its `[table] key`, its options, and how it is
+read from the config and written back into `config.toml` (comments kept). See
 `crates/daemon/src/settings/editable.rs`.
 
 **Engine** — the speech-to-text engine chosen by `stt.engine`: `whisper`

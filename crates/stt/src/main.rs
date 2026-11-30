@@ -28,7 +28,8 @@ use whispy_common::inference;
 
 use reply::Outcome;
 
-/// Largest request body accepted: a 60 s clip is ~2 MB; this leaves headroom.
+/// Largest request body accepted: a minute of audio is ~2 MB, and whispy-daemon
+/// caps `audio.max_clip_secs` at 30 min (~58 MB) to stay under this.
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Parser, Debug)]

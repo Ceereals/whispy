@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -13,6 +14,10 @@ const DEFAULT_TOML: &str = include_str!("../../../config/default.toml");
 
 /// The hallucination blacklist baked into the binary (runtime fallback + `setup` seed).
 const DEFAULT_HALLUCINATIONS_TOML: &str = include_str!("../../../config/hallucinations.toml");
+
+/// Longest `audio.max_clip_secs` accepted: 30 min of 16 kHz s16 audio is a
+/// ~58 MB WAV, under whispy-stt's 64 MiB request cap.
+const MAX_CLIP_SECS_LIMIT: f64 = 1800.0;
 
 /// The embedded `default.toml`, exposed so `setup` can seed a user config file.
 pub fn default_config_toml() -> &'static str {
@@ -191,7 +196,8 @@ fn default_key_delay() -> u64 {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Ui {
     /// Desktop notifications on transient state transitions (`success`/`error`),
-    /// for sessions without the Quickshell pill (see [`NotifyMode`]).
+    /// for sessions without the Quickshell pill, plus notices the pill can't
+    /// show (see [`NotifyMode`]).
     #[serde(default)]
     pub notify: NotifyMode,
 }
@@ -273,6 +279,12 @@ impl NotifyMode {
             Self::On => true,
             Self::Off => false,
         }
+    }
+
+    /// Whether to fire a notice the pill has no way to show (e.g. a recording
+    /// cut at `audio.max_clip_secs`): everywhere unless notifications are off.
+    pub fn should_notice(self) -> bool {
+        self != Self::Off
     }
 }
 
@@ -453,10 +465,12 @@ impl Config {
         if self.audio.gain <= 0.0 || !self.audio.gain.is_finite() {
             return Err(format!("audio.gain must be > 0, got {}", self.audio.gain));
         }
-        if self.audio.max_clip_secs <= 0.0 || !self.audio.max_clip_secs.is_finite() {
+        let min_clip_secs = Duration::from_millis(self.audio.min_clip_ms).as_secs_f64();
+        let max_clip_secs = self.audio.max_clip_secs;
+        if !(max_clip_secs > min_clip_secs && max_clip_secs <= MAX_CLIP_SECS_LIMIT) {
             return Err(format!(
-                "audio.max_clip_secs must be > 0, got {}",
-                self.audio.max_clip_secs
+                "audio.max_clip_secs must be above audio.min_clip_ms ({min_clip_secs} s) \
+                 and at most {MAX_CLIP_SECS_LIMIT} s, got {max_clip_secs}"
             ));
         }
         if !(0.0..=1.0).contains(&self.filter.fuzzy_ratio) {
@@ -796,9 +810,19 @@ mod tests {
         cfg.audio.gain = 0.0;
         assert!(cfg.validate().is_err());
 
-        let (mut cfg, _g) = valid_config();
-        cfg.audio.max_clip_secs = 0.0;
-        assert!(cfg.validate().is_err());
+        // At or below min_clip_ms (400 ms by default) every clip would be dropped;
+        // past the limit the WAV outgrows whispy-stt's request cap.
+        for bad in [0.0, -60.0, 0.4, f64::NAN, f64::INFINITY, 1800.5] {
+            let (mut cfg, _g) = valid_config();
+            cfg.audio.max_clip_secs = bad;
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("audio.max_clip_secs"), "{bad}: {err}");
+        }
+        for good in [0.5, 60.0, 1800.0] {
+            let (mut cfg, _g) = valid_config();
+            cfg.audio.max_clip_secs = good;
+            assert!(cfg.validate().is_ok(), "{good}: {:?}", cfg.validate());
+        }
 
         let (mut cfg, _g) = valid_config();
         cfg.filter.fuzzy_ratio = 1.5;
@@ -913,6 +937,13 @@ mod tests {
         assert!(NotifyMode::Auto.should_notify(DisplayServer::X11));
         // Wayland gets the Quickshell pill, so auto stays quiet to avoid double-serving.
         assert!(!NotifyMode::Auto.should_notify(DisplayServer::Wayland));
+    }
+
+    #[test]
+    fn notices_the_pill_cannot_show_fire_unless_off() {
+        assert!(NotifyMode::Auto.should_notice());
+        assert!(NotifyMode::On.should_notice());
+        assert!(!NotifyMode::Off.should_notice());
     }
 
     #[test]

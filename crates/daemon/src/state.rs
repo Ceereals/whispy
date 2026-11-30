@@ -238,10 +238,10 @@ mod tests {
         assert_eq!(snap.state, State::Recording);
         assert!((snap.rms - 0.5).abs() < 1e-6);
 
-        status.error("too_long", "clip too long");
+        status.error("stt_error", "connection refused");
         let snap = status.snapshot();
         assert_eq!(snap.state, State::Error);
-        assert_eq!(snap.error_kind.as_deref(), Some("too_long"));
+        assert_eq!(snap.error_kind.as_deref(), Some("stt_error"));
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

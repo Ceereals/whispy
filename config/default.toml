@@ -91,6 +91,7 @@ entries = {}
 # Desktop notifications on success/error, for sessions without the Quickshell pill:
 #   "auto" = notify only on X11 (the layer-shell pill can't run there) (default)
 #   "on"   = always notify   "off" = never
+# A recording cut at audio.max_clip_secs is announced unless this is "off".
 notify = "auto"
 
 [llm]

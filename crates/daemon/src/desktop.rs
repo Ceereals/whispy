@@ -109,8 +109,11 @@ impl Desktop for WaylandDesktop {
     fn type_text(&self, text: &str) -> Result<(), String> {
         // `--` stops wtype's option parsing, so a transcript starting with `-`
         // is typed literally instead of being read as a flag.
-        let status = proc::status(Command::new("wtype").arg("--").arg(text), proc::TYPING)
-            .map_err(|e| format!("failed to run wtype ({e}); is wtype installed?"))?;
+        let status = proc::status(
+            Command::new("wtype").arg("--").arg(text),
+            proc::typing(text.chars().count()),
+        )
+        .map_err(|e| format!("failed to run wtype ({e}); is wtype installed?"))?;
         if !status.success() {
             return Err(format!("wtype exited with {status}"));
         }
@@ -274,7 +277,7 @@ impl Desktop for X11Desktop {
             Command::new("xdotool")
                 .args(["type", "--clearmodifiers", "--"])
                 .arg(text),
-            proc::TYPING,
+            proc::typing(text.chars().count()),
         )
         .map_err(|e| format!("failed to run xdotool ({e}); is xdotool installed?"))?;
         if !status.success() {

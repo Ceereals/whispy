@@ -96,7 +96,7 @@ Cargo workspace (`resolver = "3"`, `edition = "2024"`, MSRV `rust-version = 1.88
 | `setup.rs` | `whispy-daemon setup` — idempotent one-shot bootstrap (install the STT engine: `whispy-stt` via cargo or whisper.cpp build; fetch + verify its model; ydotool perms, seed config, install systemd unit, opt-in Quickshell), then prints keybinds for the detected config (`HyprConfig`: Omarchy 4 Lua / Omarchy 3 / Hyprland Lua / hyprlang). |
 | `transcripts.rs` | `TranscriptLog` — the transcript log (`transcripts.jsonl`): owns the `Record` shape, its location, size-capped rotation, appending, and reading both generations oldest first (`read`, `newest(n)`). The only code that touches the file. |
 | `stats.rs` | `whispy-daemon stats` — read-only summary of the transcript log (accepted vs dropped by reason) for filter tuning. |
-| `settings/` | `whispy-daemon settings` — ratatui settings TUI (microphone + level meter + test dictation, language, typing, auto-stop, history). `form.rs` is the pure, tested screen state; `editable.rs` declares each editable setting once (key, options, read, write) and saves in one step (edit `config.toml` with `toml_edit` so comments survive → parse → `validate` → write); `mic.rs` reuses `audio::Recorder` so the meter/test hear what dictation hears. Terminal palette colors only, so it follows the Omarchy theme. |
+| `settings/` | `whispy-daemon settings` — ratatui settings TUI (microphone + level meter + test dictation, engine, language, typing, auto-stop, max length, history). `form.rs` is the pure, tested screen state; `editable.rs` declares each editable setting once (key, options, read, write) and saves in one step (edit `config.toml` with `toml_edit` so comments survive → parse → `validate` → write); `mic.rs` reuses `audio::Recorder` so the meter/test hear what dictation hears. Terminal palette colors only, so it follows the Omarchy theme. |
 
 ## IPC protocol
 
@@ -209,7 +209,8 @@ binaries (not whisper-server/model), publish a GitHub release, and push to the A
   same flag itself because `cargo install --git` ignores repo config.
 - whisper-server / whispy-stt is launched/supervised by the daemon and respawned in-process by the
   `SttSupervisor` monitor thread (`stt_server.rs`) if it dies. Don't shell out to start it elsewhere. STT requests are
-  bounded by `stt.timeout_secs` so a hung server surfaces an error instead of stalling.
+  bounded by `stt.timeout_secs` per 30 s of audio (`stt::request_timeout`) so a hung server
+  surfaces an error instead of stalling, while a long clip still gets the time it needs.
 - Hyprland configs are now Lua (`hyprland.lua`, `hl.bind`) as well as hyprlang
   (`hyprland.conf`); Omarchy 4 adds an `o.bind` helper and loads user binds from
   `~/.config/hypr/bindings.lua`. Omarchy owns SUPER+SPACE (and its ALT/SHIFT/CTRL

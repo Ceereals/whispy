@@ -16,8 +16,14 @@ use std::time::{Duration, Instant};
 pub const CLIPBOARD: Duration = Duration::from_secs(2);
 /// The paste keystroke (`ydotool key`).
 pub const KEYS: Duration = Duration::from_secs(5);
-/// Typing a whole transcript (`wtype`, `xdotool type` at ~12 ms per character).
-pub const TYPING: Duration = Duration::from_secs(30);
+/// Typing a transcript of `chars` characters (`wtype`, `xdotool type` at
+/// ~12 ms per character): 30 s plus twice xdotool's pace, so a long dictation
+/// is typed in full instead of killed midway.
+pub fn typing(chars: usize) -> Duration {
+    const BASE: Duration = Duration::from_secs(30);
+    const PER_CHAR: Duration = Duration::from_millis(25);
+    BASE.saturating_add(PER_CHAR.saturating_mul(u32::try_from(chars).unwrap_or(u32::MAX)))
+}
 /// Quick probes: focused-window class, `date`, `notify-send`.
 pub const PROBE: Duration = Duration::from_secs(2);
 
@@ -115,6 +121,14 @@ fn collect(rx: &mpsc::Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_deadline_outlasts_xdotool_on_long_text() {
+        assert_eq!(typing(0), Duration::from_secs(30));
+        // ~5 min of dictation: xdotool needs ~54 s at 12 ms per character.
+        assert!(typing(4500) > Duration::from_secs(54) * 2);
+        assert!(typing(usize::MAX) > Duration::from_secs(30));
+    }
 
     #[test]
     fn output_captures_stdout_and_status() {

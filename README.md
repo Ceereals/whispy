@@ -167,8 +167,9 @@ either engine mishears (e.g. `["Hyprland", "Omarchy"]`).
 ## Configuration
 
 The everyday settings have a screen: **`whispy-daemon settings`** picks the microphone (with a
-live level meter and a test dictation, `t`), the language, paste vs type, and the silence
-auto-stop, and shows the latest transcripts with why any were dropped. It edits your
+live level meter and a test dictation, `t`), the language, paste vs type, the silence
+auto-stop and the max dictation length, and shows the latest transcripts with why any were
+dropped. It edits your
 `config.toml` in place (comments kept) and restarts the daemon on save. On Omarchy, open it
 floating like Omarchy's own TUIs:
 
@@ -178,8 +179,10 @@ omarchy-launch-tui --app-id=TUI.float whispy-daemon settings
 
 Defaults are baked into the daemon (see [`config/default.toml`](config/default.toml)). Override
 any of them by copying the file to `$XDG_CONFIG_HOME/whispy/config.toml`. Common knobs:
-`stt.engine` and the model/server paths (`[stt]`), the per-request `stt.timeout_secs`, the hallucination
-filter thresholds (`[filter]`), and `injection.mode` to switch between paste and type.
+`stt.engine` and the model/server paths (`[stt]`), `stt.timeout_secs` (the transcription
+deadline per 30 s of audio), `audio.max_clip_secs` (at that length recording stops and what you
+said is typed, default 5 min), the hallucination filter thresholds (`[filter]`), and
+`injection.mode` to switch between paste and type.
 
 To tune the filter, run **`whispy-daemon stats`** — it summarizes the transcript log
 (`$XDG_STATE_HOME/whispy/transcripts.jsonl`) as accepted vs dropped clips, broken down by drop
