@@ -32,7 +32,7 @@ language = "auto"
 #   "vulkan" = force the Vulkan GPU backend (needs libvulkan + a GPU ICD)
 #   "cpu"    = CPU only (whisper: auto-enables OpenBLAS when `libopenblas` is installed)
 backend = "auto"
-timeout_secs = 30        # hard cap on one /inference request (guards against a hung GPU)
+timeout_secs = 30        # cap on one /inference request per 30 s of audio (guards against a hung GPU)
 
 [audio]
 # PipeWire source (node name, see `pactl list sources short`) to record from.
@@ -41,7 +41,7 @@ source = ""
 # whisper's input format; validated at startup, don't change.
 rate = 16000
 channels = 1
-max_clip_secs = 60.0      # auto-stop with error: too_long beyond this
+max_clip_secs = 300.0     # at this length, stop recording and transcribe what was said
 min_clip_ms = 400         # shorter clips are dropped silently
 rms_interval_ms = 80      # RMS publish cadence while recording
 gain = 1.0                # linear gain on captured samples (mic is quiet; raise for meter)

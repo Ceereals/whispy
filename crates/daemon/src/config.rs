@@ -56,8 +56,9 @@ pub struct Stt {
     /// it was built with.
     #[serde(default)]
     pub backend: ComputeBackend,
-    /// Hard cap on a single `/inference` request. Without it a hung whisper-server
-    /// (e.g. a GPU/Vulkan lockup) would strand the daemon in `transcribing` forever.
+    /// Hard cap on a single `/inference` request, per started 30 s of audio
+    /// (see `stt::request_timeout`). Without it a hung whisper-server (e.g. a
+    /// GPU/Vulkan lockup) would strand the daemon in `transcribing` forever.
     #[serde(default = "default_stt_timeout_secs")]
     pub timeout_secs: u64,
     /// Speech-to-text engine the daemon runs as its STT server (see [`Engine`]).
@@ -85,6 +86,8 @@ fn default_stt_timeout_secs() -> u64 {
 pub struct Audio {
     pub rate: u32,
     pub channels: u16,
+    /// Longest recording: at this length capture stops and what was said is
+    /// transcribed and delivered, as if the user had stopped.
     pub max_clip_secs: f64,
     pub min_clip_ms: u64,
     pub rms_interval_ms: u64,
@@ -94,7 +97,7 @@ pub struct Audio {
     pub gain: f32,
     /// Trailing-silence auto-stop: once speech has been heard, this many
     /// milliseconds of continuous silence stops capture and transcribes what was
-    /// said. `0` disables it (stop only on the explicit command or `too_long`).
+    /// said. `0` disables it (stop only on the explicit command or `max_clip_secs`).
     #[serde(default = "default_silence_timeout_ms")]
     pub silence_timeout_ms: u64,
     /// RMS (normalized to `[0, 1]`) at or below which an RMS window counts as
@@ -120,7 +123,7 @@ fn default_silence_rms_threshold() -> f32 {
 }
 
 impl Audio {
-    /// Total samples at which capture auto-stops (`error: too_long`).
+    /// Total samples at which capture auto-stops and the clip is transcribed.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -449,6 +452,12 @@ impl Config {
 
         if self.audio.gain <= 0.0 || !self.audio.gain.is_finite() {
             return Err(format!("audio.gain must be > 0, got {}", self.audio.gain));
+        }
+        if self.audio.max_clip_secs <= 0.0 || !self.audio.max_clip_secs.is_finite() {
+            return Err(format!(
+                "audio.max_clip_secs must be > 0, got {}",
+                self.audio.max_clip_secs
+            ));
         }
         if !(0.0..=1.0).contains(&self.filter.fuzzy_ratio) {
             return Err(format!(
@@ -785,6 +794,10 @@ mod tests {
 
         let (mut cfg, _g) = valid_config();
         cfg.audio.gain = 0.0;
+        assert!(cfg.validate().is_err());
+
+        let (mut cfg, _g) = valid_config();
+        cfg.audio.max_clip_secs = 0.0;
         assert!(cfg.validate().is_err());
 
         let (mut cfg, _g) = valid_config();

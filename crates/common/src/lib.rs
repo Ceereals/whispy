@@ -58,7 +58,7 @@ pub struct StateSnapshot {
     pub state: State,
     /// Microphone RMS in `[0.0, 1.0]`, updated while recording.
     pub rms: f32,
-    /// Machine-readable error identifier (e.g. `stt_error`, `too_long`).
+    /// Machine-readable error identifier (e.g. `stt_error`, `inject_error`).
     pub error_kind: Option<String>,
     /// Human-readable error detail for the UI.
     pub error_message: Option<String>,

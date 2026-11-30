@@ -3,13 +3,17 @@
 //! [`App`] maps socket commands onto the lifecycle of a dictation:
 //!
 //! ```text
-//!            start                    stop / trailing silence
-//!   Idle ─────────────► Recording ───────────────────────────► Idle
-//!    ▲                     │ max duration (too_long)            │ clip handed off
-//!    │  stop / cancel /    ▼                                    ▼
-//!    └───── start ─────  Overrun            Transcribing ─► filter ─► Delivering
-//!                                           (off-thread)             ─► success / error ─► Idle
+//!            start          stop / trailing silence / max length
+//!   Idle ─────────────► Recording ──────────────────────────────► Idle
+//!                                                                  │ clip handed off
+//!                                                                  ▼
+//!                       Transcribing ─► filter ─► Delivering ─► success / error ─► Idle
+//!                       (off-thread)
 //! ```
+//!
+//! Reaching `audio.max_clip_secs` ends a recording like trailing silence does:
+//! what was said is transcribed and delivered, with a notification that the
+//! recording was cut at the limit.
 //!
 //! Only one capture is live at a time (the `Recording` slot); the clips it hands
 //! off transcribe on their own threads, so a new recording may start while an
@@ -44,16 +48,14 @@ use crate::transcripts::{Record, TranscriptLog};
 pub struct CaptureEvents {
     /// Called roughly every `rms_interval_ms` with a normalized RMS in `[0, 1]`.
     pub rms: Box<dyn Fn(f32) + Send>,
-    /// Fires once if the clip reaches `max_clip_secs`; the capture auto-stops.
-    pub too_long: Box<dyn FnOnce() + Send>,
+    /// Fires once when the clip reaches `max_clip_secs` and capture ends.
+    pub max_length: Box<dyn FnOnce() + Send>,
     /// Fires once when trailing silence after speech ends the clip.
     pub silence: Box<dyn FnOnce() + Send>,
 }
 
 /// A live capture, as the session drives it.
 pub trait Capture: Send {
-    /// True once the capture hit the max-duration cap and stopped on its own.
-    fn auto_stopped(&self) -> bool;
     /// Stop and return the clip, or `None` if it is too short or held no speech.
     fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>>;
     /// Stop and discard the clip.
@@ -100,22 +102,13 @@ struct Clip {
 /// The session's mutable state, under one lock.
 #[derive(Default)]
 struct Lifecycle {
-    /// The live (or overrun) recording, if any.
+    /// The live recording, if any.
     recording: Option<Recording>,
     /// The id the next recording gets. Ids only grow, so a larger id is newer.
     next_id: u64,
     /// Clips of recordings with a smaller id were cancelled: they neither
     /// deliver nor publish anything.
     cancelled_below: u64,
-}
-
-impl Lifecycle {
-    /// Whether a recording is capturing right now (live, not overrun).
-    fn is_recording(&self) -> bool {
-        self.recording
-            .as_ref()
-            .is_some_and(|r| !r.capture.auto_stopped())
-    }
 }
 
 /// How one clip ended.
@@ -199,11 +192,6 @@ impl App {
 
     fn start(self: &Arc<Self>, workflow: Option<String>) -> Resp {
         let mut lifecycle = self.lifecycle.lock().expect("lifecycle lock");
-        // An overrun recording (too_long, already reported) that no stop/cancel
-        // reclaimed: tear it down and start fresh.
-        if let Some(stale) = lifecycle.recording.take_if(|r| r.capture.auto_stopped()) {
-            stale.capture.cancel();
-        }
         if lifecycle.recording.is_some() {
             return Resp::err("already recording");
         }
@@ -227,29 +215,36 @@ impl App {
         }
     }
 
-    /// The callbacks for recording `id`: meter, max-duration overrun, auto-stop.
+    /// The callbacks for recording `id`: meter, and the two auto-stops (max
+    /// length, trailing silence), which both finish the recording.
     fn capture_events(self: &Arc<Self>, id: u64) -> CaptureEvents {
         let rms_status = self.status.clone();
-        let too_long = Arc::clone(self);
-        // The capture fires `silence` from its reader thread, and finishing
-        // joins that very thread: finish on a fresh thread to avoid a self-join.
+        let max_length = Arc::clone(self);
         let silence = Arc::clone(self);
         CaptureEvents {
             rms: Box::new(move |rms| rms_status.recording(rms)),
-            too_long: Box::new(move || {
-                warn!("clip exceeded max duration");
-                let message = "clip exceeded the maximum duration";
-                too_long.status.error("too_long", message);
-                too_long
-                    .ports
-                    .notify("Dictation too long", "Clip exceeded the maximum duration.");
+            max_length: Box::new(move || {
+                let secs = max_length.cfg.audio.max_clip_secs;
+                warn!(max_clip_secs = secs, "auto-stop at max clip length");
+                max_length.ports.notify(
+                    "Dictation hit the time limit",
+                    &format!("Recording stopped at {secs} s; transcribing what you said."),
+                );
+                max_length.spawn_auto_finish(id);
             }),
             silence: Box::new(move || {
                 info!("auto-stop on trailing silence");
-                let app = Arc::clone(&silence);
-                silence.ports.spawn(Box::new(move || app.auto_finish(id)));
+                silence.spawn_auto_finish(id);
             }),
         }
+    }
+
+    /// Finish recording `id` after it stopped on its own. The capture reports
+    /// that from its reader thread, and finishing joins that very thread:
+    /// finish on a fresh thread to avoid a self-join.
+    fn spawn_auto_finish(self: &Arc<Self>, id: u64) {
+        let app = Arc::clone(self);
+        self.ports.spawn(Box::new(move || app.auto_finish(id)));
     }
 
     fn stop(self: &Arc<Self>) -> Resp {
@@ -264,9 +259,10 @@ impl App {
         Resp::ok()
     }
 
-    /// Finish recording `id`, which auto-stopped on trailing silence, exactly as
-    /// an explicit `stop` would. Runs on its own thread; a no-op if a stop or
-    /// cancel already reclaimed that recording (even if a newer one is live).
+    /// Finish recording `id`, which auto-stopped (trailing silence or max
+    /// length), exactly as an explicit `stop` would. Runs on its own thread; a
+    /// no-op if a stop or cancel already reclaimed that recording (even if a
+    /// newer one is live).
     fn auto_finish(&self, id: u64) {
         if let Some(clip) = self
             .take_recording(|r| r.id == id)
@@ -318,21 +314,16 @@ impl App {
         if id < lifecycle.cancelled_below {
             return false;
         }
-        if !lifecycle.is_recording() {
+        if lifecycle.recording.is_none() {
             publish(&self.status);
         }
         true
     }
 
-    /// Stop a recording and hand off its clip. An overrun capture is discarded
-    /// (`too_long` was already reported) and a too-short or speechless clip goes
-    /// back to idle silently; neither yields a clip.
+    /// Stop a recording and hand off its clip. A too-short or speechless clip
+    /// goes back to idle silently and yields none.
     fn close(&self, recording: Recording) -> Option<Clip> {
         let Recording { id, capture, ctx } = recording;
-        if capture.auto_stopped() {
-            capture.cancel();
-            return None;
-        }
         let Some(samples) = capture.finish(self.cfg.audio.min_samples()) else {
             self.report(id, Status::idle);
             return None;
@@ -454,7 +445,7 @@ impl Ports for LivePorts {
     fn start_capture(&self, events: CaptureEvents) -> std::io::Result<Box<dyn Capture>> {
         let capture = self
             .recorder
-            .start(events.rms, events.too_long, events.silence)?;
+            .start(events.rms, events.max_length, events.silence)?;
         Ok(Box::new(PwCapture(capture)))
     }
 
@@ -494,10 +485,6 @@ impl Ports for LivePorts {
 struct PwCapture(audio::Capture);
 
 impl Capture for PwCapture {
-    fn auto_stopped(&self) -> bool {
-        self.0.auto_stopped()
-    }
-
     fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>> {
         self.0.finish(min_samples)
     }
@@ -530,7 +517,7 @@ fn notify(summary: &str, body: &str) {
 mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::JoinHandle;
 
@@ -548,7 +535,6 @@ mod tests {
     struct FakeCapture {
         events: Mutex<Option<CaptureEvents>>,
         samples: usize,
-        auto_stopped: AtomicBool,
         finished: AtomicUsize,
         cancelled: AtomicUsize,
     }
@@ -558,10 +544,9 @@ mod tests {
             self.events.lock().unwrap().take().expect("events")
         }
 
-        /// What the reader does at `max_clip_secs`: flag, then report.
-        fn overrun(&self) {
-            self.auto_stopped.store(true, Ordering::Relaxed);
-            (self.take_events().too_long)();
+        /// What the reader does at `max_clip_secs`.
+        fn max_length(&self) {
+            (self.take_events().max_length)();
         }
 
         fn silence(&self) {
@@ -576,10 +561,6 @@ mod tests {
     struct CaptureHandle(Arc<FakeCapture>);
 
     impl Capture for CaptureHandle {
-        fn auto_stopped(&self) -> bool {
-            self.0.auto_stopped.load(Ordering::Relaxed)
-        }
-
         fn finish(self: Box<Self>, min_samples: usize) -> Option<Vec<i16>> {
             self.0.finished.fetch_add(1, Ordering::Relaxed);
             (self.0.samples >= min_samples).then(|| vec![0; self.0.samples])
@@ -846,38 +827,43 @@ mod tests {
     }
 
     #[test]
-    fn an_overrun_recording_is_reclaimed_by_the_next_start() {
-        let h = Harness::new("too-long");
+    fn reaching_the_max_length_delivers_what_was_said() {
+        // Regression (#15): the clip was discarded with `error: too_long`.
+        let h = Harness::new("max-length");
         h.start();
-        h.fake.capture(0).overrun();
-
-        let snap = h.state();
-        assert_eq!(snap.state, State::Error);
-        assert_eq!(snap.error_kind.as_deref(), Some("too_long"));
-        assert_eq!(h.fake.notified(), ["Dictation too long"]);
-
-        // The stale capture is torn down and a fresh one starts.
-        h.start();
-        assert_eq!(h.fake.capture(0).cancelled.load(Ordering::Relaxed), 1);
-        assert_eq!(h.state().state, State::Recording);
-
-        h.stop();
+        h.fake.capture(0).max_length();
         h.fake.settle();
-        assert_eq!(h.fake.capture(1).finished.load(Ordering::Relaxed), 1);
+
+        assert_eq!(h.fake.capture(0).finished.load(Ordering::Relaxed), 1);
         assert_eq!(h.fake.delivered(), ["hello world"]);
+        assert_eq!(h.state().state, State::Success);
+        assert_eq!(h.fake.notified(), ["Dictation hit the time limit"]);
+        assert_err(&h.send(Cmd::Stop), "not recording");
+
+        // The next dictation starts normally.
+        h.start();
+        assert_eq!(h.state().state, State::Recording);
     }
 
     #[test]
-    fn stopping_an_overrun_recording_discards_it() {
-        let h = Harness::new("too-long-stop");
-        h.start();
-        h.fake.capture(0).overrun();
-        h.stop();
-        h.fake.settle();
+    fn max_length_racing_an_explicit_stop_finishes_exactly_once() {
+        // Push-to-talk: the key is released right as the limit is reached.
+        for round in 0..50 {
+            let h = Harness::new(&format!("max-length-race-{round}"));
+            h.start();
+            let capture = h.fake.capture(0);
+            let limit = std::thread::spawn(move || capture.max_length());
+            let stopped = h.send(Cmd::Stop);
+            limit.join().unwrap();
+            h.fake.settle();
 
-        assert_eq!(h.fake.capture(0).cancelled.load(Ordering::Relaxed), 1);
-        assert_eq!(h.fake.transcribed.load(Ordering::Relaxed), 0);
-        assert_eq!(h.state().error_kind.as_deref(), Some("too_long"));
+            assert!(
+                stopped.ok || stopped.error.as_deref() == Some("not recording"),
+                "{stopped:?}"
+            );
+            assert_eq!(h.fake.capture(0).closes(), 1);
+            assert_eq!(h.fake.delivered(), ["hello world"]);
+        }
     }
 
     #[test]

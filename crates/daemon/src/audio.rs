@@ -6,8 +6,8 @@
 //! container whose samples are big-endian, and reading those as little-endian turns
 //! speech into noise (whisper then hallucinates). See [`record_args`]. A
 //! reader thread parses it into `i16` samples, applies `audio.gain`, reports RMS
-//! every `audio.rms_interval_ms`, and caps the buffer at `audio.max_clip_secs`
-//! (firing `on_too_long`). The first ~50 ms are dropped to skip the USB codec's
+//! every `audio.rms_interval_ms`, and stops at `audio.max_clip_secs` (firing
+//! `on_max_length`; what was captured is kept). The first ~50 ms are dropped to skip the USB codec's
 //! stream-start transient, which would otherwise dominate peak normalization.
 //!
 //! On stop, the buffer is peak-normalized (only amplifying quiet clips) before
@@ -52,13 +52,14 @@ impl Recorder {
     }
 
     /// Start capturing. `on_rms` is called roughly every `rms_interval_ms` with a
-    /// normalized RMS in `[0, 1]`. `on_too_long` fires once if the clip reaches
-    /// `max_clip_secs` (capture stops accumulating). `on_silence` fires once if,
+    /// normalized RMS in `[0, 1]`. `on_max_length` fires once if the clip reaches
+    /// `max_clip_secs` (capture stops accumulating; the samples are kept for
+    /// [`Capture::finish`]). `on_silence` fires once if,
     /// after speech has been heard, the clip goes silent for `silence_timeout_ms`.
     pub fn start<R, M, S>(
         &self,
         on_rms: R,
-        on_too_long: M,
+        on_max_length: M,
         on_silence: S,
     ) -> std::io::Result<Capture>
     where
@@ -88,7 +89,7 @@ impl Recorder {
                 &cfg,
                 reader_signals,
                 on_rms,
-                on_too_long,
+                on_max_length,
                 on_silence,
             )
         });
@@ -159,7 +160,7 @@ fn read_loop<R, M, S>(
     cfg: &Audio,
     signals: Signals,
     on_rms: R,
-    on_too_long: M,
+    on_max_length: M,
     on_silence: S,
 ) -> Vec<i16>
 where
@@ -190,7 +191,7 @@ where
     let mut skipped = 0usize;
     let mut sq_sum = 0.0f64;
     let mut window_count = 0usize;
-    let mut too_long = false;
+    let mut hit_max = false;
 
     'outer: loop {
         if signals.stop.load(Ordering::Relaxed) {
@@ -246,7 +247,7 @@ where
             }
 
             if samples.len() >= max_samples {
-                too_long = true;
+                hit_max = true;
                 break 'outer;
             }
         }
@@ -255,9 +256,9 @@ where
 
     signals.speech_heard.store(speech_seen, Ordering::Relaxed);
 
-    if too_long {
+    if hit_max {
         signals.auto_stopped.store(true, Ordering::Relaxed);
-        on_too_long();
+        on_max_length();
     } else if hit_silence {
         debug!(silent_windows, "trailing-silence auto-stop");
         on_silence();
