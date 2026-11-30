@@ -15,6 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The tag must sit on a `chore(release)` commit: aur-publish ships the
+      # PKGBUILD as committed, so a stale pkgver republishes the old version
+      # and the AUR push succeeds as a no-op.
+      - name: Check the tag matches Cargo.toml and the PKGBUILD
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/aur/PKGBUILD)
+          echo "tag=$tag Cargo.toml=$cargo PKGBUILD=$pkgver"
+          if [ "$tag" != "$cargo" ] || [ "$tag" != "$pkgver" ]; then
+            echo "::error::tag v$tag does not match Cargo.toml ($cargo) / PKGBUILD pkgver ($pkgver): bump them in a chore(release) commit and tag that"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
